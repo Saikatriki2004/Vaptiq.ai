@@ -538,12 +538,31 @@ def verify_vulnerability(self, vuln_data: dict, scan_id: str) -> dict:
         
         if result.is_confirmed:
             logger.log("VERIFIER", f"✓ CONFIRMED by AI: {vuln.title}")
-            # Update the vulnerability in Redis
-            # TODO: Implement atomic update to saved vulnerabilities
-            return {"verified": True, "vuln": vuln.title}
+            # Atomically update the vulnerability status in Redis
+            update_success = logger.update_vulnerability_status(
+                vuln_title=vuln.title,
+                new_status="AI_CONFIRMED",
+                additional_fields={
+                    "ai_confidence": getattr(result, 'confidence', None),
+                    "ai_reasoning": getattr(result, 'reasoning', None),
+                    "verification_attempts": getattr(result, 'attempts', 1)
+                }
+            )
+            if not update_success:
+                logger.log("VERIFIER", f"⚠️ Failed to persist AI confirmation for: {vuln.title}")
+            return {"verified": True, "vuln": vuln.title, "persisted": update_success}
         else:
             logger.log("VERIFIER", f"✗ Not confirmed by AI: {vuln.title}")
-            return {"verified": False, "vuln": vuln.title}
+            # Atomically update the vulnerability to mark as rejected
+            update_success = logger.update_vulnerability_status(
+                vuln_title=vuln.title,
+                new_status="AI_REJECTED",
+                additional_fields={
+                    "ai_confidence": getattr(result, 'confidence', None),
+                    "ai_reasoning": getattr(result, 'reasoning', None)
+                }
+            )
+            return {"verified": False, "vuln": vuln.title, "persisted": update_success}
             
     except Exception as e:
         logger.log("VERIFIER", f"AI verification failed: {str(e)}")

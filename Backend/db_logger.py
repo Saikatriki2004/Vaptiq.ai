@@ -62,3 +62,86 @@ class DatabaseLogger:
         key = f"scan:{self.scan_id}:progress"
         self.redis_client.set(key, str(percentage))
         self.redis_client.expire(key, 86400)
+        
+    def update_vulnerability_status(self, vuln_title: str, new_status: str, additional_fields: dict = None) -> bool:
+        """
+        Atomically update a specific vulnerability's status in the stored list.
+        
+        Uses Redis WATCH/MULTI/EXEC for optimistic locking to prevent race conditions
+        when multiple verification tasks update the same vulnerability list concurrently.
+        
+        Args:
+            vuln_title: The title of the vulnerability to update (used as identifier)
+            new_status: New status value (e.g., "AI_CONFIRMED", "AI_REJECTED")
+            additional_fields: Optional dict of additional fields to update on the vulnerability
+            
+        Returns:
+            True if update succeeded, False if transaction was aborted (concurrent modification)
+        """
+        key = f"scan:{self.scan_id}:vulnerabilities"
+        max_retries = 3
+        
+        for attempt in range(max_retries):
+            try:
+                # Create a pipeline with WATCH for optimistic locking
+                with self.redis_client.pipeline() as pipe:
+                    # WATCH the key - transaction will abort if key changes before EXEC
+                    pipe.watch(key)
+                    
+                    # Get current data
+                    current_data = pipe.get(key)
+                    
+                    if current_data is None:
+                        pipe.unwatch()
+                        self.log("ATOMIC_UPDATE", f"No vulnerabilities found for scan, cannot update {vuln_title}")
+                        return False
+                    
+                    # Parse the JSON array
+                    vulnerabilities = json.loads(current_data)
+                    
+                    # Find and update the matching vulnerability
+                    updated = False
+                    for vuln in vulnerabilities:
+                        if vuln.get("title") == vuln_title:
+                            vuln["status"] = new_status
+                            vuln["ai_verified"] = (new_status == "AI_CONFIRMED")
+                            vuln["verification_timestamp"] = datetime.now().isoformat()
+                            
+                            # Apply any additional fields
+                            if additional_fields:
+                                vuln.update(additional_fields)
+                            
+                            updated = True
+                            break
+                    
+                    if not updated:
+                        pipe.unwatch()
+                        self.log("ATOMIC_UPDATE", f"Vulnerability not found: {vuln_title}")
+                        return False
+                    
+                    # Start transaction block
+                    pipe.multi()
+                    
+                    # Write updated data
+                    pipe.set(key, json.dumps(vulnerabilities))
+                    pipe.expire(key, 86400)
+                    
+                    # Execute transaction - will raise WatchError if key was modified
+                    pipe.execute()
+                    
+                    self.log("ATOMIC_UPDATE", f"Successfully updated {vuln_title} to status: {new_status}")
+                    return True
+                    
+            except redis.WatchError:
+                # Another process modified the data - retry
+                self.log("ATOMIC_UPDATE", f"Concurrent modification detected, retrying... (attempt {attempt + 1}/{max_retries})")
+                continue
+            except json.JSONDecodeError as e:
+                self.log("ATOMIC_UPDATE", f"Failed to parse vulnerabilities JSON: {str(e)}")
+                return False
+            except Exception as e:
+                self.log("ATOMIC_UPDATE", f"Unexpected error during atomic update: {str(e)}")
+                return False
+        
+        self.log("ATOMIC_UPDATE", f"Failed to update {vuln_title} after {max_retries} retries due to contention")
+        return False

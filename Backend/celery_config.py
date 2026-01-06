@@ -136,38 +136,42 @@ async def _sweep_stale_scans_async():
     
     cutoff_time = datetime.now() - timedelta(minutes=45)
     
-    # Find stale scans
-    # TODO: Replace with Prisma query when migrated
-    from main import scans_db  # Import mock database
+    # Ensure database connection
+    if not db.is_connected():
+        await db.connect()
     
-    stale_scans = []
-    for scan_id, scan_data in scans_db.items():
-        if scan_data.get("status") == "RUNNING":
-            created_at = scan_data.get("created_at")
-            if created_at and (datetime.now() - created_at).total_seconds() > 2700:  # 45 minutes
-                stale_scans.append({
-                    "id": scan_id,
-                    "user_id": scan_data.get("user_id"),
-                    "target": scan_data.get("target", {})
-                })
+    # Find stale scans (RUNNING for > 45 minutes = worker crashed)
+    stale_scans = await db.scan.find_many(
+        where={
+            "status": "RUNNING",
+            "createdAt": {"lt": cutoff_time}
+        },
+        include={
+            "target": True  # Include target relation for userId
+        }
+    )
     
     for scan in stale_scans:
-        # Calculate cost
-        cost = 0 if scan["target"].get("dry_run") else 10
+        # Calculate cost (all scans cost 10 credits; dry_run check was from legacy mock)
+        cost = 10
         
-        # Mark as failed in mock DB
-        scans_db[scan["id"]]["status"] = "FAILED"
+        # Mark as failed in database
+        await db.scan.update(
+            where={"id": scan.id},
+            data={"status": "FAILED"}
+        )
         
-        # Refund user if it was a paid scan
-        if cost > 0 and scan.get("user_id"):
+        # Refund user if scan has a valid target with userId
+        user_id = scan.target.userId if scan.target else None
+        if cost > 0 and user_id:
             await _refund_user(
-                user_id=scan["user_id"],
+                user_id=user_id,
                 amount=cost,
-                scan_id=scan["id"],
+                scan_id=scan.id,
                 reason="STALE_JOB_TIMEOUT (Worker crashed/redeployed)"
             )
             
-        logger.info(f"🧹 Swept stale scan {scan['id'][:8]} and refunded {cost} credits to user {scan.get('user_id', 'unknown')[:8]}")
+        logger.info(f"🧹 Swept stale scan {scan.id[:8]} and refunded {cost} credits to user {user_id[:8] if user_id else 'unknown'}")
     
     if stale_scans:
         logger.info(f"✅ Sweeper recovered {len(stale_scans)} stale jobs")
