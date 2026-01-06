@@ -205,17 +205,29 @@ class MitreEngine:
                 node = AttackNode(id=n["id"], label=n["label"], type=n.get("type", "technique"))
                 nodes.append(node)
                 generated_nodes[n["id"]] = node
-                
+
+            # Map MITRE IDs to internal technique IDs for remapping
+            mitre_id_map = {t.mitre_id: t.id for t in techniques if t.mitre_id}
+
+            # Track if any entry technique is connected
+            entry_connected = False
+
             for e in data.get("edges", []):
-                edges.append(AttackEdge(source=e["source"], target=e["target"]))
+                source = e["source"]
+                target = e["target"]
                 
-            # Link entry techniques to the first generated node(s) if not explicitly linked
-            # (The prompt asked to connect, but we need to handle the connection logic if the AI returns isolated subgraph)
-            # For simplicity, let's assume the AI returns edges from the entry points if it knows their IDs. 
-            # But we didn't give it the exact IDs we used (tech_TXXXX).
-            # So we might need to link our techniques to the first node of the AI chain.
-            
-            if generated_nodes:
+                # Check if source is a MITRE ID that needs remapping
+                if source in mitre_id_map:
+                    source = mitre_id_map[source]
+                    entry_connected = True
+                # Check if source is directly the technique ID (unlikely given prompt but possible)
+                elif any(t.id == source for t in techniques):
+                    entry_connected = True
+
+                edges.append(AttackEdge(source=source, target=target, description=e.get("description")))
+
+            # Link entry techniques to the first generated node(s) ONLY if the AI returned an isolated subgraph
+            if generated_nodes and not entry_connected:
                 first_ai_node = list(generated_nodes.values())[0]
                 for tech in techniques:
                     edges.append(AttackEdge(source=tech.id, target=first_ai_node.id, description="Escalates to"))
