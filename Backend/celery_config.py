@@ -141,6 +141,7 @@ async def _sweep_stale_scans_async():
         await db.connect()
     
     # Find stale scans (RUNNING for > 45 minutes = worker crashed)
+    # Uses Prisma to query the persistent database instead of in-memory mock
     stale_scans = await db.scan.find_many(
         where={
             "status": "RUNNING",
@@ -152,26 +153,29 @@ async def _sweep_stale_scans_async():
     )
     
     for scan in stale_scans:
-        # Calculate cost (all scans cost 10 credits; dry_run check was from legacy mock)
-        cost = 10
-        
-        # Mark as failed in database
-        await db.scan.update(
-            where={"id": scan.id},
-            data={"status": "FAILED"}
-        )
-        
-        # Refund user if scan has a valid target with userId
-        user_id = scan.target.userId if scan.target else None
-        if cost > 0 and user_id:
-            await _refund_user(
-                user_id=user_id,
-                amount=cost,
-                scan_id=scan.id,
-                reason="STALE_JOB_TIMEOUT (Worker crashed/redeployed)"
+        try:
+            # Calculate cost (all scans cost 10 credits; dry_run check was from legacy mock)
+            cost = 10
+
+            # Mark as failed in database
+            await db.scan.update(
+                where={"id": scan.id},
+                data={"status": "FAILED"}
             )
             
-        logger.info(f"🧹 Swept stale scan {scan.id[:8]} and refunded {cost} credits to user {user_id[:8] if user_id else 'unknown'}")
+            # Refund user if scan has a valid target with userId
+            user_id = scan.target.userId if scan.target else None
+            if cost > 0 and user_id:
+                await _refund_user(
+                    user_id=user_id,
+                    amount=cost,
+                    scan_id=scan.id,
+                    reason="STALE_JOB_TIMEOUT (Worker crashed/redeployed)"
+                )
+
+            logger.info(f"🧹 Swept stale scan {scan.id[:8]} and refunded {cost} credits to user {user_id[:8] if user_id else 'unknown'}")
+        except Exception as e:
+            logger.error(f"Failed to process stale scan {scan.id}: {str(e)}")
     
     if stale_scans:
         logger.info(f"✅ Sweeper recovered {len(stale_scans)} stale jobs")
